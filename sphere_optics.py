@@ -70,7 +70,9 @@ def Model(wvl, size_equ, dndlogdp, dpg, RRI, IRI, nonabs_fraction, shape,
 
   wvl: wavelengths in nm (scalar or array). All other per-mode inputs are
   dicts keyed by mode as in the wrapper; dndlogdp in m^-3, dpg diameters in
-  micrometer. RH/kappa/num_theta/density/size_equ and the two path arguments
+  micrometer. IRI[mode] may be a scalar (spectrally flat) or an array with
+  one value per entry of ``wvl`` (spectral IRI, same order; 2026-12 V8).
+  RH/kappa/num_theta/density/size_equ and the two path arguments
   are accepted for compatibility and ignored (ISARA humidifies by adjusting
   dpg and the CRI itself and always calls with RH=0, kappa=0; size
   equivalence is meaningless for spheres). Raises for non-sphere shapes.
@@ -92,9 +94,13 @@ def Model(wvl, size_equ, dndlogdp, dpg, RRI, IRI, nonabs_fraction, shape,
     d_f = 10.0 ** logd_f
     nn = np.interp(logd_f, logd, n_bins)
     area = np.pi / 4.0 * d_f ** 2 * nn        # um2 m-3 per logD
+    iri = np.asarray(IRI[key], float)
+    if iri.ndim and iri.size != wvl.size:
+      raise ValueError(f"IRI for mode '{key}' has {iri.size} values for "
+                       f"{wvl.size} wavelengths")
     for k, w in enumerate(wvl):
       logx = np.log(np.pi * d_f / (float(w) / 1000.0))
-      qe, qs = _q_at(t, RRI[key], IRI[key], logx)
+      qe, qs = _q_at(t, RRI[key], float(iri[k]) if iri.ndim else float(iri), logx)
       # um2 m-3 -> m-1 is a factor 1e-12
       ext_tot[k] += np.trapz(qe * area, logd_f) * 1e-12
       sca_tot[k] += np.trapz(qs * area, logd_f) * 1e-12
