@@ -87,6 +87,25 @@ def _weighted_median(vals, w):
     return float(u[k])
   return float(edges[k] + (edges[k + 1] - edges[k]) * (0.5 - c0) / (c1 - c0))
 
+IRI_REF_NM = 532.0  # default reference wavelength of a spectral IRI
+
+def spectral_iri(iri_ref, wvl, iri_slope=0.0, iri_ref_nm=IRI_REF_NM):
+  """IRI at the wavelengths ``wvl`` (nm) for k(lambda) = iri_ref (lambda/ref)^-slope.
+
+  Returns the scalar iri_ref when iri_slope == 0 (spectrally flat, the
+  historical ISARA assumption), so flat calls stay bit-identical; otherwise an
+  array with one value per wavelength, in the order of ``wvl``.
+  """
+  if iri_slope is None or iri_slope == 0:
+    return iri_ref
+  wl = np.asarray(wvl, dtype=float).reshape(-1)
+  return iri_ref * (wl / float(iri_ref_nm)) ** (-float(iri_slope))
+
+def _check_spectral(model, iri_slope):
+  """Spectral IRI needs a forward model that accepts per-wavelength IRI."""
+  if iri_slope and getattr(model, "__module__", "") != "sphere_optics":
+    raise ValueError("a spectral IRI (iri_slope != 0) requires forward_engine='table'")
+
 def _output_wavelengths(wvl_dry, wvl_wet, val_wvl, out_wvl):
   """Sorted union (nm, int) of every wavelength the retrieval should report."""
   wl = list(wvl_dry["sca"]) + list(wvl_dry["abs"])
@@ -128,6 +147,9 @@ def Retr_PSD(radii_um,
   obs_cov=None,
   sizing_corr=None,
   kappa_fit='absolute',
+  iri_slope=0.0,
+  iri_ref_nm=IRI_REF_NM,
+  gate=True,
 ):
 
   """
@@ -242,6 +264,12 @@ def Retr_PSD(radii_um,
     itself differs from wet_meas by the dry closure factor. The closure factor used per wet
     channel is reported as 'kappa_dry_closure_{wvl}_unitless'.
   :type kappa_fit: str
+  :param iri_slope: Spectral slope w of the dry IRI, k(lambda) = IRI (lambda/iri_ref_nm)^-w
+    (0 = spectrally flat, historical); the retrieved dry_IRI is the value at iri_ref_nm.
+    Non-zero values require forward_engine='table'.
+  :param iri_ref_nm: Reference wavelength (nm) of the retrieved IRI when iri_slope != 0.
+  :param gate: chi2-wmean only; False skips the CRI and kappa min-chi^2 <= 1 acceptance gates
+    (the caller applies its own acceptance test). Default True (historical).
   :return: Dictionary with retrieved dry CRI (and kappa when attempted), calculated coefficients/SSA at the measured (and validation) wavelengths, and attempt flags (0 no attempt, 1 attempt, 2 success); failed values are NaN
   :rtype: dict
 
@@ -338,7 +366,7 @@ def Retr_PSD(radii_um,
     Nonabs_fraction, Shape, Rho_dry, num_theta, path_optical_dataset, path_mopsmap_executable,
     lut=lut, model=model, estimator=estimator,
     sca_sigma=sca_sigma, abs_sigma=abs_sigma, obs_cov=obs_cov,
-    sizing_corr=sizing_corr)
+    sizing_corr=sizing_corr, iri_slope=iri_slope, iri_ref_nm=iri_ref_nm, gate=gate)
   for key in Results:
     finalout[key] = Results[key]
   cri_success = Results["dry_RRI_unitless"] is not None
@@ -388,7 +416,8 @@ def Retr_PSD(radii_um,
       KResults = Retr_kappa(wvl_wet, val_wvl, optical_measurements, sd, dpg, RH_wet, kappa_p,
         CRI_dry, Size_equ, Nonabs_fraction, Shape, Rho_wet, num_theta,
         path_optical_dataset, path_mopsmap_executable, model=model,
-        estimator=estimator, wet_sigma=wet_sigma, dry_closure=dry_closure)
+        estimator=estimator, wet_sigma=wet_sigma, dry_closure=dry_closure,
+        iri_slope=iri_slope, iri_ref_nm=iri_ref_nm, gate=gate)
       for key in KResults:
         finalout[key] = KResults[key]
       if KResults["kappa_unitless"] is not None:
@@ -409,7 +438,8 @@ def Retr_PSD(radii_um,
         for tag, rh_state in states:
           hum = humidified_optics(sd, dpg, CRI_dry, kappa_ret, rh_state, all_wvl,
             Size_equ, Nonabs_fraction, Shape, Rho_wet, num_theta,
-            path_optical_dataset, path_mopsmap_executable, model=model)
+            path_optical_dataset, path_mopsmap_executable, model=model,
+            iri_slope=iri_slope, iri_ref_nm=iri_ref_nm)
           for gkey in ("gf_unitless", "RRI_unitless", "IRI_unitless"):
             finalout[f'{tag}_{gkey}'] = hum[gkey]
           for key, value in hum.items():
@@ -447,6 +477,9 @@ def Retr_CRI(wvl_dict,
   abs_sigma=None,
   obs_cov=None,
   sizing_corr=None,
+  iri_slope=0.0,
+  iri_ref_nm=IRI_REF_NM,
+  gate=True,
 ):
 
   """
@@ -476,12 +509,22 @@ def Retr_CRI(wvl_dict,
   :type path_optical_dataset: str
   :param path_mopsmap_executable: String indicating the path for the mopsmap.exe file
   :type path_mopsmap_executable: str                                  
+  :param iri_slope: Spectral slope w of the IRI, k(lambda) = IRI (lambda/iri_ref_nm)^-w, applied to
+    every candidate (the candidate IRI is then the value at iri_ref_nm); 0 = spectrally flat
+    (historical). Non-zero values require the 'table' forward engine.
+  :param iri_ref_nm: Reference wavelength (nm) of the candidate IRI when iri_slope != 0.
+  :param gate: chi2-wmean only. True (historical): no solution unless min reduced chi^2 <= 1.
+    False: always return the posterior estimate (callers apply their own acceptance test).
+    Either way the outputs also carry the grid-minimum candidate (dry_RRI/IRI_at_min_chi2_unitless)
+    and the posterior variances dry_RRI_var_unitless and dry_IRI_condvar_unitless (IRI variance
+    conditional on RRI under the same quadrature weights).
   :return: Dictionary (Results) with the retrieved complex refractive index, calculated scattering and absorption coefficients in native measurements, and calculated single scattering albedo and extinction coefficients in measured and validation wavelengths
   :rtype: numpy dictionary
   """
 
   if model is None:
     model = MMModel
+  _check_spectral(model, iri_slope)
   L1 = len(CRI_p[:,0]) # length of array with all possible cri values
   L2 = len(wvl_dict["sca"]) # number of scattering channels
   L2a = len(wvl_dict["abs"]) # number of absorption channels (may differ)
@@ -511,7 +554,7 @@ def Retr_CRI(wvl_dict,
   ## same wavelengths, CRI grid and particle assumptions; in every other case
   ## the original subprocess loop below runs unchanged.
   use_lut = False
-  if lut is not None and len(sd) == 1 and sizing_corr is None:
+  if lut is not None and len(sd) == 1 and sizing_corr is None and not iri_slope:
     lut_mode = next(iter(sd))
     use_lut = (
       np.all(np.isfinite(sd[lut_mode]))
@@ -534,7 +577,7 @@ def Retr_CRI(wvl_dict,
     IRI_p = {}
     for imode in sd:
       RRI_p[imode] = CRI_p[i1,0]
-      IRI_p[imode] = CRI_p[i1,1]
+      IRI_p[imode] = spectral_iri(CRI_p[i1,1], wvl, iri_slope, iri_ref_nm)
     if sizing_corr is not None:
       ## each candidate RI sees its own corrected optical-sizer diameters
       dpg_c = {m: dpg[m] * np.exp(sizing_corr["shift"][i1]) for m in dpg}
@@ -599,7 +642,9 @@ def Retr_CRI(wvl_dict,
       chi2 /= n_ch
     k_best = int(np.nanargmin(chi2))
     Results["dry_CRI_min_chi2_unitless"] = float(chi2[k_best])
-    if chi2[k_best] <= 1.0:
+    Results["dry_RRI_at_min_chi2_unitless"] = float(CRI_p[k_best, 0])
+    Results["dry_IRI_at_min_chi2_unitless"] = float(CRI_p[k_best, 1])
+    if (not gate) or chi2[k_best] <= 1.0:
       ## quadrature weights: exp(-chi2/2) times the grid cell measure, so the
       ## non-uniform IRI ladder does not bias the posterior integrals
       w = np.exp(-0.5 * n_ch * (chi2 - chi2[k_best]))
@@ -615,6 +660,14 @@ def Retr_CRI(wvl_dict,
       Results["dry_CRI_n_accepted_unitless"] = int(np.sum(chi2 <= 1.0))
       Results["dry_RRI_accepted_std_unitless"] = float(np.sqrt(w @ (CRI_p[:, 0] - rri) ** 2))
       Results["dry_IRI_accepted_std_unitless"] = float(np.sqrt(w @ (CRI_p[:, 1] - iri_mean) ** 2))
+      ## posterior variances; the IRI one conditional on RRI (Gaussian-limit
+      ## identity Var(I|R) = Var(I) - Cov(I,R)^2/Var(R)), for callers that
+      ## combine the grid posterior with an external joint covariance
+      v_r = float(w @ (CRI_p[:, 0] - rri) ** 2)
+      v_i = float(w @ (CRI_p[:, 1] - iri_mean) ** 2)
+      c_ri = float(w @ ((CRI_p[:, 0] - rri) * (CRI_p[:, 1] - iri_mean)))
+      Results["dry_RRI_var_unitless"] = v_r
+      Results["dry_IRI_condvar_unitless"] = max(v_i - (c_ri ** 2 / v_r if v_r > 0 else 0.0), 0.0)
   else:
     raise ValueError(f"estimator must be 'linf-mean' or 'chi2-wmean', got '{estimator}'")
 
@@ -623,7 +676,7 @@ def Retr_CRI(wvl_dict,
     IRI_d = {}
     for imode in sd:
       RRI_d[imode] = rri
-      IRI_d[imode] = iri
+      IRI_d[imode] = spectral_iri(iri, wvl, iri_slope, iri_ref_nm)
     if sizing_corr is not None:
       k = _nearest_sizing_candidate(sizing_corr, rri, iri)
       sd = {m: sd[m] / sizing_corr["wr"][k] for m in sd}
@@ -656,7 +709,8 @@ def Retr_CRI(wvl_dict,
         Results[f'dry_cal_SSA_{wvl_dict["abs"][i2]}_unitless'] = results[f'ssa_{wvl_dict["abs"][i2]}']
         Results[f'dry_cal_ext_coef_{wvl_dict["abs"][i2]}_m-1'] = results[f'ext_coeff_{wvl_dict["abs"][i2]}_m-1']
       if val_wvl is not None: # if validation wavelengths are requested, provide outputs for those wavelengths as well
-        results = model(val_wvl,size_equ,sd,dpg,RRI_d,IRI_d,nonabs_fraction,shape,rho,0,0,num_theta,path_optical_dataset,path_mopsmap_executable)
+        IRI_v = {m: spectral_iri(iri, val_wvl, iri_slope, iri_ref_nm) for m in sd}
+        results = model(val_wvl,size_equ,sd,dpg,RRI_d,IRI_v,nonabs_fraction,shape,rho,0,0,num_theta,path_optical_dataset,path_mopsmap_executable)
         for iwvl in range(len(val_wvl)):
           Results[f'dry_cal_sca_coef_{val_wvl[iwvl]}_m-1'] = results[f'ssa_{val_wvl[iwvl]}']*results[f'ext_coeff_{val_wvl[iwvl]}_m-1']
           Results[f'dry_cal_SSA_{val_wvl[iwvl]}_unitless'] = results[f'ssa_{val_wvl[iwvl]}']
@@ -684,6 +738,9 @@ def Retr_kappa(wvl_dict,
   estimator='linf-mean',
   wet_sigma=None,
   dry_closure=None,
+  iri_slope=0.0,
+  iri_ref_nm=IRI_REF_NM,
+  gate=True,
 ):
   """
   Returns aerosol particle hygroscopic growth factor from a humdified scattering coefficeint measurement, dry complex refractive index, and a measured number concentration for an aerosol size distribution. WARNINGS: 1) numpy must be installed to the python environment 2) mopsmap_wrapper.py must be present in a directory that is in your PATH.
@@ -696,6 +753,10 @@ def Retr_kappa(wvl_dict,
   leave their channel unscaled. ``wet_sigma`` stays in measured-wet space and is unchanged.
   The returned ``wet_cal_*`` values remain the raw (unscaled) forward model at the selected
   kappa.
+
+  ``iri_slope``/``iri_ref_nm``: spectral dry IRI, CRI_d[1] being its value at iri_ref_nm (see
+  Retr_CRI). ``gate`` (chi2-wmean only): False always returns the posterior estimate instead
+  of requiring min reduced chi^2 <= 1.
   
   :param wvl_dict: Dictionary of wavelengths associated with each of the scattering and absorption measurements
   :type wvl_dict: numpy dictionary
@@ -731,6 +792,7 @@ def Retr_kappa(wvl_dict,
 
   if model is None:
     model = MMModel
+  _check_spectral(model, iri_slope)
   L1 = len(kappa_p) # length of array with all possible kappa values
   L2 = len(wvl_dict["sca"]) # number of measured scattering (Sc) coefficient channels
 
@@ -754,16 +816,18 @@ def Retr_kappa(wvl_dict,
   RRIw = 1.33 # set rri of water
   IRIw = 0 # set iri of water
 
-  def _wet_state(kappa_val):
+  def _wet_state(kappa_val, wl=None):
     """gf-grown diameters and water-volume-mixed CRI for one kappa."""
+    wl = wvl if wl is None else wl
     gf = np.power((1+kappa_val*RH/(100-RH)),1/3)
+    k_dry = spectral_iri(CRI_d[1], wl, iri_slope, iri_ref_nm)
     dpg_w = {}
     RRI_w = {}
     IRI_w = {}
     for imode in sd:
       dpg_w[imode] = np.squeeze(np.multiply(gf,dpg[imode]))
       RRI_w[imode] = (CRI_d[0]+((gf**3)-1)*RRIw)/(gf**3)
-      IRI_w[imode] = (CRI_d[1]+((gf**3)-1)*IRIw)/(gf**3)
+      IRI_w[imode] = (k_dry+((gf**3)-1)*IRIw)/(gf**3)
     return dpg_w, RRI_w, IRI_w
 
   ref_scat_coef = np.array([optical_measurements[f'wet_meas_sca_coef_{wvl_dict["sca"][i2]}_m-1']
@@ -819,7 +883,7 @@ def Retr_kappa(wvl_dict,
         chi2[i1] = np.mean((Cdif/0.01)**2)
     k_best = int(np.nanargmin(chi2))
     Results["kappa_min_chi2_unitless"] = float(chi2[k_best])
-    if chi2[k_best] <= 1.0:
+    if np.isfinite(chi2[k_best]) and ((not gate) or chi2[k_best] <= 1.0):
       w = np.exp(-0.5*L2*(chi2 - chi2[k_best]))
       w = w * _axis_cell_widths(kappa_p)  # no-op on the uniform default grid
       w = w / w.sum()
@@ -838,6 +902,7 @@ def Retr_kappa(wvl_dict,
       Results[f'wet_cal_SSA_{wvl_dict["sca"][i2]}_unitless'] = results[f'ssa_{wvl_dict["sca"][i2]}']
       Results[f'wet_cal_ext_coef_{wvl_dict["sca"][i2]}_m-1'] = results[f'ext_coeff_{wvl_dict["sca"][i2]}_m-1']
     if val_wvl is not None:
+      dpg_w, RRI_w, IRI_w = _wet_state(kappa_sel, val_wvl)
       results = model(val_wvl,size_equ,sd,dpg_w,RRI_w,IRI_w,nonabs_fraction,shape,rho,0,0,num_theta,path_optical_dataset,path_mopsmap_executable)
       for iwvl in range(len(val_wvl)):
         Results[f'wet_cal_sca_coef_{val_wvl[iwvl]}_m-1'] = results[f'ssa_{val_wvl[iwvl]}']*results[f'ext_coeff_{val_wvl[iwvl]}_m-1']
@@ -860,6 +925,8 @@ def humidified_optics(sd,
   path_optical_dataset,
   path_mopsmap_executable,
   model=None,
+  iri_slope=0.0,
+  iri_ref_nm=IRI_REF_NM,
 ):
   """
   Forward-calculate humidified optical properties at an arbitrary relative humidity.
@@ -876,6 +943,8 @@ def humidified_optics(sd,
   :param kappa: Retrieved (or assumed) hygroscopicity parameter
   :param RH: Percent relative humidity of the humidified state (must be < 100)
   :param wvl: Array of output wavelengths in nm
+  :param iri_slope: Spectral slope of the dry IRI (CRI_d[1] is its value at iri_ref_nm); the
+    reported humidified 'IRI_unitless' is then the value at iri_ref_nm
   :return: Dictionary with 'gf_unitless', 'RRI_unitless', 'IRI_unitless' (humidified CRI)
     and per-wavelength 'sca_coef_{w}_m-1', 'abs_coef_{w}_m-1', 'ext_coef_{w}_m-1',
     'SSA_{w}_unitless'
@@ -883,6 +952,7 @@ def humidified_optics(sd,
   """
   if model is None:
     model = MMModel
+  _check_spectral(model, iri_slope)
   wvl = np.unique(np.asarray(wvl).astype(int))
   gf3 = 1 + kappa * RH / (100 - RH)
   if not gf3 >= GF3_MIN:
@@ -895,16 +965,17 @@ def humidified_optics(sd,
   dpg_w = {}
   RRI_w = {}
   IRI_w = {}
+  k_dry = spectral_iri(CRI_d[1], wvl, iri_slope, iri_ref_nm)
   for imode in sd:
     dpg_w[imode] = np.squeeze(np.multiply(gf, dpg[imode]))
     RRI_w[imode] = (CRI_d[0]+((gf**3)-1)*RRIw)/(gf**3) # volume weighted humidified rri
-    IRI_w[imode] = (CRI_d[1]+((gf**3)-1)*IRIw)/(gf**3) # volume weighted humidified iri
+    IRI_w[imode] = (k_dry+((gf**3)-1)*IRIw)/(gf**3) # volume weighted humidified iri
   results = model(wvl,size_equ,sd,dpg_w,RRI_w,IRI_w,nonabs_fraction,shape,rho,0,0,num_theta,path_optical_dataset,path_mopsmap_executable)
   first_mode = next(iter(sd))
   out = {
     "gf_unitless": float(gf),
     "RRI_unitless": float(RRI_w[first_mode]),
-    "IRI_unitless": float(IRI_w[first_mode]),
+    "IRI_unitless": float((CRI_d[1]+((gf**3)-1)*IRIw)/(gf**3)),
   }
   for w in wvl:
     ext = results[f'ext_coeff_{w}_m-1']

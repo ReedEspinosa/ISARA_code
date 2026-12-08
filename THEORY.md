@@ -156,3 +156,18 @@ to the pipeline's RH ceiling policy.
   this circularity; see ASCENT-ACP todo_reed.txt (HIGH PRIORITY).
 - Single bulk kappa and sphericity weaken for coarse-mode-influenced
   windows (see Retr_PSD docstring notes).
+
+## 7. Spectral IRI and optional gates (2026-12, for ASCENT-ACP V8)
+
+- `iri_slope` (w) in `Retr_PSD`, `Retr_CRI`, `Retr_kappa`, `humidified_optics`:
+  k(lambda) = IRI_ref (lambda / `iri_ref_nm`)^(-w), `iri_ref_nm` = 532 by default. Each CRI
+  candidate's IRI is its value at the reference wavelength; w = 0 (default) is the historical
+  spectrally flat CRI and is bit-identical to it (`spectral_iri` returns the scalar). Humidified
+  states mix k(lambda) with water per wavelength; the reported humidified IRI is the value at
+  the reference wavelength. Non-zero w needs `forward_engine='table'`
+  (`sphere_optics.Model` accepts one IRI per wavelength); the LUT path is skipped.
+- `gate=False` (chi2-wmean only) skips the min reduced chi^2 <= 1 acceptance of the CRI and
+  kappa stages: the posterior estimate is always returned and the caller applies its own test.
+- New CRI outputs: `dry_RRI/IRI_at_min_chi2_unitless` (grid-minimum candidate),
+  `dry_RRI_var_unitless` and `dry_IRI_condvar_unitless` (posterior variance of IRI conditional
+  on RRI, Var(I) - Cov(I,R)^2 / Var(R), same quadrature weights).
