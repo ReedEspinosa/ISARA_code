@@ -45,6 +45,33 @@ def default_kappa_grid(kappa_min=0.0):
 ## (division by gf^3) is untrustworthy, and gf^3 <= 0 is outright complex
 GF3_MIN = 0.3
 
+def growth_factor_cubed(kappa, RH, RH_dry=0.0):
+  """
+  Volume growth factor gf^3 of kappa-Kohler growth from the measured dry state to RH.
+
+  The measured "dry" state (the PSD, the dry scattering and absorption, the retrieved dry CRI)
+  is the aerosol at the relative humidity RH_dry of the dry measurement, not at 0%. With
+  a(RH) = RH/(100-RH) the volume relative to the 0% state is 1 + kappa*a(RH), so the growth
+  from the measured dry state is
+
+      gf^3 = (1 + kappa*a(RH)) / (1 + kappa*a(RH_dry)).
+
+  RH_dry = 0 gives the historical 1 + kappa*a(RH), which treats the measured dry state as
+  free of water. RH below RH_dry gives gf^3 < 1 for kappa > 0: a state drier than measured.
+  Returns NaN where either volume term is not positive (complex state, negative kappa only).
+
+  :param kappa: Hygroscopicity parameter (scalar or array)
+  :param RH: Percent relative humidity of the target state (< 100)
+  :param RH_dry: Percent relative humidity of the measured dry state (default 0)
+  :return: gf^3, same shape as kappa
+  """
+  kappa = np.asarray(kappa, dtype=float)
+  num = 1.0 + kappa * RH / (100.0 - RH)
+  den = 1.0 + kappa * RH_dry / (100.0 - RH_dry)
+  with np.errstate(invalid='ignore', divide='ignore'):
+    gf3 = np.where((num > 0) & (den > 0), num / den, np.nan)
+  return gf3
+
 def _axis_cell_widths(vals):
   """Per-candidate quadrature weight along one grid axis.
 
@@ -126,6 +153,7 @@ def Retr_PSD(radii_um,
   wet_wvl=None,
   RH_wet=80,
   RH_ambient=None,
+  RH_dry=0.0,
   CRI_p=None,
   kappa_p=None,
   val_wvl=None,
@@ -179,6 +207,14 @@ def Retr_PSD(radii_um,
     kappa retrieval succeeds, the humidified state is also forward-calculated at this RH and
     reported under 'amb_cal_*' keys (plus 'amb_gf/RRI/IRI_unitless' and 'RH_ambient_percent')
   :type RH_ambient: double
+  :param RH_dry: Percent relative humidity of the dry measurements (the nephelometer sample RH
+    the dry scattering refers to; the PSD and the retrieved dry CRI are taken to be the same
+    state). Growth to RH_wet and RH_ambient is counted from this state: gf^3 = (1 + kappa
+    a(RH))/(1 + kappa a(RH_dry)), a = RH/(100-RH) (see growth_factor_cubed). The default 0 is
+    the historical convention, which treats the measured dry state as free of water and
+    returns a smaller kappa (true/returned = 1.10 at RH_dry = 20% and 1.30 at 40% for a
+    returned kappa of 0.10). Pass the real RH whenever it is known.
+  :type RH_dry: double
   :param out_wvl: Optional array of wavelengths (nm) at which the full dry/wet/ambient optical
     set is reported, in addition to the measured and validation wavelengths
   :type out_wvl: numpy array
@@ -417,7 +453,7 @@ def Retr_PSD(radii_um,
         CRI_dry, Size_equ, Nonabs_fraction, Shape, Rho_wet, num_theta,
         path_optical_dataset, path_mopsmap_executable, model=model,
         estimator=estimator, wet_sigma=wet_sigma, dry_closure=dry_closure,
-        iri_slope=iri_slope, iri_ref_nm=iri_ref_nm, gate=gate)
+        iri_slope=iri_slope, iri_ref_nm=iri_ref_nm, gate=gate, RH_dry=RH_dry)
       for key in KResults:
         finalout[key] = KResults[key]
       if KResults["kappa_unitless"] is not None:
@@ -439,7 +475,7 @@ def Retr_PSD(radii_um,
           hum = humidified_optics(sd, dpg, CRI_dry, kappa_ret, rh_state, all_wvl,
             Size_equ, Nonabs_fraction, Shape, Rho_wet, num_theta,
             path_optical_dataset, path_mopsmap_executable, model=model,
-            iri_slope=iri_slope, iri_ref_nm=iri_ref_nm)
+            iri_slope=iri_slope, iri_ref_nm=iri_ref_nm, RH_dry=RH_dry)
           for gkey in ("gf_unitless", "RRI_unitless", "IRI_unitless"):
             finalout[f'{tag}_{gkey}'] = hum[gkey]
           for key, value in hum.items():
@@ -741,6 +777,7 @@ def Retr_kappa(wvl_dict,
   iri_slope=0.0,
   iri_ref_nm=IRI_REF_NM,
   gate=True,
+  RH_dry=0.0,
 ):
   """
   Returns aerosol particle hygroscopic growth factor from a humdified scattering coefficeint measurement, dry complex refractive index, and a measured number concentration for an aerosol size distribution. WARNINGS: 1) numpy must be installed to the python environment 2) mopsmap_wrapper.py must be present in a directory that is in your PATH.
@@ -757,6 +794,12 @@ def Retr_kappa(wvl_dict,
   ``iri_slope``/``iri_ref_nm``: spectral dry IRI, CRI_d[1] being its value at iri_ref_nm (see
   Retr_CRI). ``gate`` (chi2-wmean only): False always returns the posterior estimate instead
   of requiring min reduced chi^2 <= 1.
+
+  ``RH_dry``: percent relative humidity of the measured dry state (PSD, dry scattering, dry
+  CRI). The candidate kappa grows the PSD from that state to RH, gf^3 = (1 + kappa a(RH)) /
+  (1 + kappa a(RH_dry)) (growth_factor_cubed), so the fitted kappa is referenced to 0% RH as
+  kappa-Kohler defines it. The default 0 is the historical convention (measured dry state
+  taken as free of water).
   
   :param wvl_dict: Dictionary of wavelengths associated with each of the scattering and absorption measurements
   :type wvl_dict: numpy dictionary
@@ -819,7 +862,7 @@ def Retr_kappa(wvl_dict,
   def _wet_state(kappa_val, wl=None):
     """gf-grown diameters and water-volume-mixed CRI for one kappa."""
     wl = wvl if wl is None else wl
-    gf = np.power((1+kappa_val*RH/(100-RH)),1/3)
+    gf = np.power(growth_factor_cubed(kappa_val, RH, RH_dry),1/3)
     k_dry = spectral_iri(CRI_d[1], wl, iri_slope, iri_ref_nm)
     dpg_w = {}
     RRI_w = {}
@@ -848,9 +891,9 @@ def Retr_kappa(wvl_dict,
                      for i2 in range(L2)])
 
   ## exclude kappa candidates whose grown state would be complex or divergent
-  ## (gf^3 = 1 + kappa*RH/(100-RH) at or below GF3_MIN); only relevant when the
-  ## grid extends negative
-  gf3_ok = (1.0 + np.asarray(kappa_p, dtype=float) * RH / (100.0 - RH)) >= GF3_MIN
+  ## (gf^3 at or below GF3_MIN, or a non-positive volume at either RH: NaN);
+  ## only relevant when the grid extends negative
+  gf3_ok = growth_factor_cubed(kappa_p, RH, RH_dry) >= GF3_MIN
 
   kappa_sel = None
   if estimator == 'linf-mean':
@@ -927,11 +970,14 @@ def humidified_optics(sd,
   model=None,
   iri_slope=0.0,
   iri_ref_nm=IRI_REF_NM,
+  RH_dry=0.0,
 ):
   """
   Forward-calculate humidified optical properties at an arbitrary relative humidity.
 
-  Grows the dry PSD by the kappa-Kohler growth factor gf = (1 + kappa*RH/(100-RH))^(1/3),
+  Grows the dry PSD by the kappa-Kohler growth factor from the measured dry state,
+  gf^3 = (1 + kappa*a(RH))/(1 + kappa*a(RH_dry)), a(RH) = RH/(100-RH) (growth_factor_cubed;
+  RH_dry = 0, the default, is the historical gf = (1 + kappa*RH/(100-RH))^(1/3)),
   mixes the dry CRI with water (RRI 1.33, IRI 0) by volume, and runs MOPSMAP at the
   requested wavelengths. This is the same humidification model used inside Retr_kappa,
   exposed so callers can compute the humidified state at any RH (e.g. ambient) and any
@@ -942,6 +988,8 @@ def humidified_optics(sd,
   :param CRI_d: Array [RRI_dry, IRI_dry]
   :param kappa: Retrieved (or assumed) hygroscopicity parameter
   :param RH: Percent relative humidity of the humidified state (must be < 100)
+  :param RH_dry: Percent relative humidity of the measured dry state that sd, dpg and CRI_d
+    describe (default 0). With RH below RH_dry the state is drier than measured (gf < 1).
   :param wvl: Array of output wavelengths in nm
   :param iri_slope: Spectral slope of the dry IRI (CRI_d[1] is its value at iri_ref_nm); the
     reported humidified 'IRI_unitless' is then the value at iri_ref_nm
@@ -954,9 +1002,9 @@ def humidified_optics(sd,
     model = MMModel
   _check_spectral(model, iri_slope)
   wvl = np.unique(np.asarray(wvl).astype(int))
-  gf3 = 1 + kappa * RH / (100 - RH)
+  gf3 = float(growth_factor_cubed(kappa, RH, RH_dry))
   if not gf3 >= GF3_MIN:
-    raise ValueError(f"kappa={kappa} at RH={RH}% gives gf^3={gf3:.3f} < {GF3_MIN}: "
+    raise ValueError(f"kappa={kappa} at RH={RH}% (dry state at {RH_dry}%) gives gf^3={gf3:.3f} < {GF3_MIN}: "
                      "complex/divergent humidified state (negative kappa states "
                      "are effective values; do not forward-model them)")
   gf = np.power(gf3, 1/3)
