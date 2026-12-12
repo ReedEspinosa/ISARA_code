@@ -23,7 +23,10 @@ ambient-RH states at any requested wavelengths.
 Assumptions inherited from the ISARA heritage (Schlosser et al., 2025):
 homogeneous spheres, one wavelength-independent CRI, one bulk kappa
 applied to all sizes, volume mixing with water (1.33 + 0i) for humidified
-CRI: RRI_w = (RRI_d + (gf^3-1)*1.33)/gf^3, gf = (1 + kappa*RH/(100-RH))^(1/3).
+CRI: RRI_w = (RRI_d + (gf^3-1)*1.33)/gf^3, with gf the kappa-Kohler growth
+from the measured dry state: gf^3 = (1 + kappa*a(RH))/(1 + kappa*a(RH_dry)),
+a(RH) = RH/(100-RH) (Sect. 4, "Dry reference"; RH_dry = 0 gives the
+historical gf = (1 + kappa*RH/(100-RH))^(1/3)).
 
 ## 2. Forward model (engines)
 
@@ -107,9 +110,10 @@ the grid bounds are then a prior statement, not a formality.
 Scan kappa over the caller's grid (ASCENT-ACP: [-0.10, 1.4) step 0.001;
 library default floor 0). For each candidate: grow all bins by gf, mix
 the CRI with water by volume, forward-model the humidified scattering
-channel(s). Candidates whose gf^3 = 1 + kappa*RH/(100-RH) falls below
-GF3_MIN = 0.3 are excluded (gf^3 <= 0 is complex; small gf^3 diverges in
-the water-volume-mixing RI) — only relevant for negative-kappa grids.
+channel(s). Candidates whose gf^3 (`growth_factor_cubed`) falls below
+GF3_MIN = 0.3, or whose volume term is not positive at either RH, are
+excluded (gf^3 <= 0 is complex; small gf^3 diverges in the
+water-volume-mixing RI) — only relevant for negative-kappa grids.
 Selection mirrors the CRI stage: historical = first kappa with all
 channels within 1% (ascending scan; biases low); `chi2-wmean` =
 posterior mean (quadrature-weighted) with sigma = `wet_sigma` (or the 1%
@@ -131,6 +135,45 @@ gamma-parameterization uncertainty (~1%) plus the non-cancelling noise
 floor — not the full instrument model. The `'ratio'` objective makes the
 residual consistent with that sigma budget.
 
+**Dry reference** (`RH_dry`, 2026-12-12; CODE_REVIEW_ISSUES #15). The
+"dry" inputs are not at 0% RH: the dry scattering is measured at the
+nephelometer sample RH (20-40% in the LARGE data), and the humidified
+target is the enhancement from that RH to RH_wet. Kappa-Kohler gives the
+particle volume relative to the 0% state as 1 + kappa*a(RH), a(RH) =
+RH/(100-RH), so the growth from the measured dry state is
+
+    gf^3 = (1 + kappa*a(RH)) / (1 + kappa*a(RH_dry)).
+
+`Retr_kappa`, `humidified_optics` and `Retr_PSD` take `RH_dry` and count
+growth this way. The measured dry state (PSD, dry scattering, retrieved
+dry CRI) is taken as one state at RH_dry; its CRI already contains that
+state's water, and the humidified CRI is the volume mix of it with the
+water added (or, below RH_dry, removed). The fitted kappa is then
+referenced to 0% RH, as kappa-Kohler defines it and as size-resolved
+instruments report it.
+
+With `RH_dry = 0` (the library default, and every ASCENT-ACP product
+through V9) the measured dry state is treated as free of water. The fit
+reproduces the same wet/dry size ratio g^3, so the two conventions are
+related exactly by
+
+    kappa_0 = (g^3 - 1)/a_w,     kappa = (g^3 - 1)/(a_w - g^3*a_d),
+
+i.e. kappa/kappa_0 = a_w/(a_w - (1 + kappa_0*a_w)*a_d): 1.10 at RH_dry =
+20% and 1.30 at 40% for kappa_0 = 0.10 (RH_wet = 80%), growing with kappa
+(1.36 at 40% for kappa = 0.20). In the ASCENT-ACP V9 files the campaign
+medians are 1.07 to 1.28. The wet state at RH_wet is the same under both
+conventions (it reproduces the target either way); a state at another RH
+is not: with RH_dry = 0 an ambient state at the nephelometer RH is grown
+although it is the measured dry state itself. A caller that knows the RH
+of its dry measurements should pass it; ASCENT-ACP does from V10 on
+(`isara.kappa_dry_reference`).
+
+Not covered: the sizers may sample at a lower RH than the nephelometer.
+The PSD is then drier than the dry scattering, which this convention does
+not model (it would need the sizer RH and, for consistency, the CRI fit to
+grow the PSD to the nephelometer RH: the original form of issue #15).
+
 A NEGATIVE retrieved kappa (target enhancement < 1) is an effective/
 statistical value — consistent with zero growth under target noise —
 not literal water loss; `Retr_PSD` skips the humidified/ambient forward
@@ -138,7 +181,8 @@ states for kappa < 0 (attempt flag still 2).
 
 ## 5. Humidified states (`humidified_optics`)
 
-For retrieved (CRI, kappa) and any RH < 100: grow diameters by gf, mix
+For retrieved (CRI, kappa) and any RH < 100: grow diameters by gf from the
+measured dry state (`RH_dry`, Sect. 4; gf < 1 below that RH), mix
 CRI with water, forward-calculate sca/abs/ext/SSA at all requested
 wavelengths. Humidified absorption is model-derived (absorption is only
 measured dry). The ambient state uses the window-mean ambient RH subject
